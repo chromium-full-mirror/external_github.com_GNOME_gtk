@@ -40,6 +40,14 @@
 #include <cairo.h>
 #include <epoxy/wgl.h>
 
+/* these values apply for D3D11.4 as well */
+#ifndef GL_HANDLE_TYPE_D3D12_FENCE_EXT
+# define GL_HANDLE_TYPE_D3D12_FENCE_EXT 0x9594
+#endif
+#ifndef GL_D3D12_FENCE_VALUE_EXT
+# define GL_D3D12_FENCE_VALUE_EXT 0x9595
+#endif
+
 /* libepoxy doesn't know about GL_WIN_swap_hint */
 typedef void (WINAPI *glAddSwapHintRectWIN_t) (GLint, GLint, GLsizei, GLsizei);
 
@@ -94,6 +102,7 @@ gdk_win32_gl_context_wgl_end_frame (GdkDrawContext      *draw_context,
 {
   GdkGLContext *context = GDK_GL_CONTEXT (draw_context);
   GdkWin32GLContextWGL *context_wgl = GDK_WIN32_GL_CONTEXT_WGL (context);
+  GdkGLContextFrame *glframe = (GdkGLContextFrame *) frame;
 
   GDK_DRAW_CONTEXT_CLASS (gdk_win32_gl_context_wgl_parent_class)->end_frame (draw_context, frame, context_data);
 
@@ -131,7 +140,71 @@ gdk_win32_gl_context_wgl_end_frame (GdkDrawContext      *draw_context,
 
   SwapBuffers (GetDC (GDK_WIN32_GL_CONTEXT (context)->handle));
 
-  gdk_gl_context_frame_handle_gpu_completion ((GdkGLContextFrame *) frame);
+  if (gdk_gl_context_has_feature (context, GDK_GL_FEATURE_EXTERNAL_OBJECTS_WIN32))
+    {
+      GdkWin32Display *display_win32 = GDK_WIN32_DISPLAY (gdk_gl_context_get_display (context));
+      ID3D11Device *d3d11_device = gdk_win32_display_get_d3d11_device (GDK_WIN32_DISPLAY (display_win32));
+      if (display_win32->gl_signal_handle != INVALID_HANDLE_VALUE && d3d11_device != NULL)
+        {
+          LUID gl_luid, d3d_luid;
+          IDXGIDevice *dxgi_device;
+          IDXGIAdapter *dxgi_adapter;
+          DXGI_ADAPTER_DESC adapter_desc;
+
+          glGetUnsignedBytevEXT (GL_DEVICE_LUID_EXT, (GLubyte*)&gl_luid);
+          hr_warn (ID3D11Device_QueryInterface (d3d11_device, &IID_IDXGIDevice, (void **)&dxgi_device));
+          hr_warn (IDXGIDevice_GetAdapter (dxgi_device, &dxgi_adapter));
+          hr_warn (IDXGIAdapter_GetDesc (dxgi_adapter, &adapter_desc));
+
+          if (memcmp (&adapter_desc.AdapterLuid, &gl_luid, sizeof (LUID)) == 0)
+            gdk_win32_gl_context_frame_setup_d3d11_fence (glframe, d3d11_device);
+
+          if (glframe->d3d11_fence != NULL)
+            {
+              HANDLE h_shared;
+              GLuint gl_semaphore = 0;
+
+              hr_warn (ID3D11Fence_CreateSharedHandle (glframe->d3d11_fence, NULL, GENERIC_ALL, NULL, &h_shared));
+
+              glGenSemaphoresEXT (1, &gl_semaphore);
+              glImportSemaphoreWin32HandleEXT (gl_semaphore, GL_HANDLE_TYPE_D3D12_FENCE_EXT, h_shared);
+
+              if (glGetError () == GL_NO_ERROR)
+                {
+                  glframe->target_value ++;
+                  glSemaphoreParameterui64vEXT (gl_semaphore, GL_D3D12_FENCE_VALUE_EXT, &glframe->target_value);
+
+                  glSignalSemaphoreEXT (gl_semaphore, 0, NULL, 0, NULL, NULL);
+                  glFlush ();
+
+                  if (SUCCEEDED (ID3D11Fence_SetEventOnCompletion (glframe->d3d11_fence,
+                                                                   glframe->target_value,
+                                                                   display_win32->gl_signal_handle)))
+                    {
+                      glframe->completion_source = gdk_win32_handle_source_new (display_win32->gl_signal_handle,
+                                                                                GDK_WIN32_GL_COMPLETION_HANDLE_EVENTS);
+
+                      g_source_set_callback (glframe->completion_source,
+                                             (GSourceFunc) gdk_win32_gl_context_frame_complete_win32_handle_cb,
+                                             glframe,
+                                             NULL);
+                      g_source_set_static_name (glframe->completion_source, "[gtk] gdk_gl_context_gpu_complete_egl");
+                      g_source_attach (glframe->completion_source, NULL);
+                      g_source_unref (glframe->completion_source);
+                    }
+                }
+
+              if (h_shared != NULL)
+                CloseHandle (h_shared);
+            }
+
+          g_win32_clear_com (&dxgi_adapter);
+          g_win32_clear_com (&dxgi_device);
+        }
+    }
+
+  if (glframe->completion_source == NULL)
+    gdk_gl_context_frame_handle_gpu_completion (glframe);
 }
 
 static cairo_region_t *
